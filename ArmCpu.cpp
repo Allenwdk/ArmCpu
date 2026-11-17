@@ -975,3 +975,238 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
   armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
   if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> (logical)); return; }
   __asm__ volatile ("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb" :: "r" (sgi) : "memory");
+}
+
+void ArmCpu::enableCPUTimeBase (bool enabled)
+{
+  uint64_t value = enabled ? 1 : 2;
+  __asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" :: "r" (value) : "memory");
+}
+
+void ArmCpu::quiesceCPU (void)
+{
+  armcpu_quiesce_calls=armcpu_quiesce_calls+1;
+  if(diagnosePower)panic("ArmCpu: unsupported quiesce requested before timer/GIC disable caller=%p halt=%u timer=%llu phase=%u",__builtin_return_address(0),armcpu_halt_calls,armcpu_timer_interrupts,armcpu_irq_phase);
+  enableCPUTimeBase (false);
+  uint64_t value = 0;
+  __asm__ volatile ("msr icc_igrpen1_el1, %0\n\tdsb sy\n\tisb" :: "r" (value) : "memory");
+}
+
+void ArmCpu::haltCPU (void)
+{
+  armcpu_halt_calls=armcpu_halt_calls+1;
+  quiesceCPU ();
+  setCPUState (kIOCPUStateStopped);
+  __asm__ volatile ("msr daifset, #15" ::: "memory");
+  for (;;) { __asm__ volatile ("wfi"); }
+}
+
+// The new core runs with its MMU and caches off until start_cpu enables them, so it reads the reset vector, ResetHandlerData
+// and the boot arguments from memory. Write those lines back to the point of coherency first: on this SoC the boot CPU's
+// dirty cache lines are not guaranteed to be visible to a core with caches off (XNU only flushes the per-CPU data).
+static void cleanToMemory (const void *start, size_t length)
+{
+  uint64_t ctr;
+  __asm__ volatile ("mrs %0, ctr_el0" : "=r" (ctr));
+  uintptr_t line = static_cast<uintptr_t> (4) << ((ctr >> 16) & 15);
+  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~(line - 1), end = reinterpret_cast<uintptr_t> (start) + length;
+  for (; address < end; address += line) { __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory"); }
+  __asm__ volatile ("dsb sy\n\tisb" ::: "memory");
+}
+
+kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+{
+  if (!secondary) { return KERN_NOT_SUPPORTED; }
+  bool hvc = false;
+  if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+  armcpu_smp_conduit = hvc ? 2 : 1;
+  static volatile uint32_t asked = 0;
+  if (gStats && __atomic_exchange_n (&asked, 1U, __ATOMIC_ACQ_REL) == 0) {
+    // What the firmware offers for idle. These calls change no state: PSCI_VERSION, then from PSCI 1.0 on PSCI_FEATURES of the SMC64
+    // CPU_SUSPEND and of PSCI_SET_SUSPEND_MODE.
+    // PSCI_VERSION is a 32-bit call: its answer is the low half of x0, and a negative one is an error.
+    const int32_t version = static_cast<int32_t> (psciCall (hvc, 0x84000000ULL, 0, 0, 0));
+    armcpu_psci[1] = version;
+    armcpu_psci[0] = 1;
+    if (version >= 0x10000) {
+      armcpu_psci[2] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0xc4000001ULL, 0, 0));
+      armcpu_psci[3] = static_cast<int32_t> (psciCall (hvc, 0x8400000aULL, 0x8400000fULL, 0, 0));
+      armcpu_psci[0] = 2;
+    }
+  }
+  // PSCI 0.2 CPU_ON (SMC64 function id); the entry point is the kernel's physical reset vector page, whose reset
+  // code selects this core's cpu_data entry by MPIDR affinity. The context id is unused by that code.
+  uint64_t entry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
+  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
+  cleanToMemory (ResetHandlerData, 0x1000);
+  cleanToMemory (const_boot_args, 0x1000);
+  armcpu_smp_step[logicalId] = 4;
+  int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
+  armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
+  return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+}
+
+const OSSymbol *ArmCpu::getCPUName (void)
+{
+  return cpuName;
+}
+
+// Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
+static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                   uint32_t *readback, uint64_t *router)
+{
+  if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+  const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+  if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
+  }
+  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
+  const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
+  write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
+  if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
+  write32 (gDist, 0x80 + word, read32 (gDist, 0x80 + word) | bit); // IGROUPR: group 1 (RAZ/WI if secure owns it)
+  *reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid) = 0xa0;
+  const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
+  write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
+  *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid) = gBootAffinity;
+  gSpi[used] = {intid, handler, context, 0};
+  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+  __atomic_fetch_or (&gSpiRoutes[intid], UINT64_C(1) << used, __ATOMIC_RELEASE);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  write32 (gDist, 0x100 + word, bit); // ISENABLER
+  if (readback != nullptr) {
+    *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+                (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
+                (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
+  }
+  if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid); }
+  return kIOReturnSuccess;
+}
+
+extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                       uint32_t *readback, uint64_t *router)
+{
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  IOReturn result = spiAttachUnlocked (intid, edge, handler, context, readback, router);
+  IOLockUnlock (lock); return result;
+}
+
+// Level summary sources acknowledge their own pin/peripheral status. Keep all
+// handlers until platform shutdown, so IRQ dispatch needs no locks or allocation.
+extern "C" IOReturn armcpu_spi_share (uint32_t intid, void (*handler) (void *), void *context)
+{
+  if (gDist == 0 || !armcpu_gic_ready || handler == nullptr || intid < 32 || intid >= 1020) { return kIOReturnBadArgument; }
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool found = false; IOReturn result = kIOReturnSuccess;
+  for (uint32_t slot = 0; slot < used; ++slot) {
+    if (gSpi[slot].id != intid) { continue; }
+    found = true;
+    if (gSpi[slot].handler == handler && gSpi[slot].context == context) { IOLockUnlock (lock); return kIOReturnSuccess; }
+  }
+  if (!found) { result = spiAttachUnlocked (intid, false, handler, context, nullptr, nullptr); }
+  else if (read32 (gDist, 0xc00 + (intid / 16) * 4) & (2U << ((intid % 16) * 2))) { result = kIOReturnBadArgument; }
+  else if (used >= ARMCPU_SPI_SLOTS) { result = kIOReturnNoResources; }
+  else {
+    gSpi[used] = {intid, handler, context, 0};
+    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or (&gSpiRoutes[intid], UINT64_C(1) << used, __ATOMIC_RELEASE);
+  }
+  IOLockUnlock (lock); return result;
+}
+
+// Usable from primary IRQ context; no lock, allocation or serial-engine access.
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
+  if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
+  write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  return kIOReturnSuccess;
+}
+
+extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+{
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { return gSpi[slot].count; }
+  }
+  return 0;
+}
+
+// One text row of the statistics for a board log. Row 0, always there: the IPI totals, whether the scheduler got
+// ml_cpu_init_completed, the idle latency the cores are registered with, and the firmware's PSCI answers. With diag=1 one more row
+// per registered core follows, each list in the order of the ranges of ArmCpuCoreStats:
+//   idle n= periods, ms= time in them | woken by timer, IPI, device interrupt, none
+//   ipi out= sent, def= asked deferred, can= cancel requests, ns= mean and longest send
+//   in awake / in idle: IPIs by the delay from the send to the handler, us= the longest
+// and after those one row per registered core with its timer interrupts by the delay after their deadline, us= the longest.
+// Returns the row's length, 0 past the last row.
+extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
+{
+  if (row == nullptr || size == 0) { return 0; }
+  const uint32_t seen = __atomic_load_n (&gCoreSeen, __ATOMIC_ACQUIRE);
+  if (index == 0) {
+    // Sums of the per-core counters, each written by its own core only. armcpu_ipi_sent and armcpu_ipi_interrupts are shared by
+    // all cores without a lock and lose counts.
+    uint64_t sent = 0, taken = 0, deferred = 0, cancelled = 0;
+    for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+      sent += gCore[c].sent; taken += armcpu_core_sgi[c]; deferred += gCore[c].sentDeferred; cancelled += gCore[c].cancelled;
+    }
+    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",
+              static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),
+              static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,
+              gIdleLatencyNs / 1000U);
+    const unsigned n = static_cast<unsigned> (strnlen (row, size));
+    if (n + 1 < size) {
+      if (armcpu_psci[0] == 0) {
+        snprintf (row + n, size - n, "not asked");
+      } else if (armcpu_psci[0] == 1) {
+        snprintf (row + n, size - n, "version=%x", static_cast<uint32_t> (armcpu_psci[1]));
+      } else {
+        snprintf (row + n, size - n, "version=%x suspend=%d mode=%d", static_cast<uint32_t> (armcpu_psci[1]), armcpu_psci[2], armcpu_psci[3]);
+      }
+    }
+    return static_cast<unsigned> (strnlen (row, size));
+  }
+  if (!gStats) { return 0; }
+  const unsigned cores = static_cast<unsigned> (__builtin_popcount (seen));
+  const bool timerRow = index > cores;
+  if (timerRow) { index -= cores; }
+  unsigned cpu = ARMCPU_SMP_SLOTS;
+  for (unsigned c = 0, at = 0; c < ARMCPU_SMP_SLOTS; c++) {
+    if ((seen & (1U << c)) != 0 && ++at == index) { cpu = c; break; }
+  }
+  if (cpu == ARMCPU_SMP_SLOTS) { return 0; }
+  const ArmCpuCoreStats &core = gCore[cpu];
+  const uint64_t hz = gCounterHz;
+  if (timerRow) {
+    snprintf (row, size, "[cpu%u timer] late awake %u/%u/%u/%u us=%llu | late in idle %u/%u/%u/%u us=%llu", cpu,
+              core.timerLate[0][0], core.timerLate[0][1], core.timerLate[0][2], core.timerLate[0][3],
+              static_cast<unsigned long long> (core.timerLateMost[0] * 1000000ULL / hz),
+              core.timerLate[1][0], core.timerLate[1][1], core.timerLate[1][2], core.timerLate[1][3],
+              static_cast<unsigned long long> (core.timerLateMost[1] * 1000000ULL / hz));
+    return static_cast<unsigned> (strnlen (row, size));
+  }
+  const uint32_t sent = core.sent, timed = core.sendsTimed;
+  snprintf (row, size, "[cpu%u] idle n=%u/%u/%u/%u ms=%llu/%llu/%llu/%llu woke t=%u i=%u d=%u n=%u | irq t=%u i=%u d=%u | ipi out=%u def=%u can=%u "
+            "ns=%llu/%llu | in awake %u/%u/%u/%u us=%llu | in idle %u/%u/%u/%u us=%llu",
+            cpu, core.idlePeriods[0], core.idlePeriods[1], core.idlePeriods[2], core.idlePeriods[3],
+            static_cast<unsigned long long> (core.idleTicks[0] * 1000 / hz), static_cast<unsigned long long> (core.idleTicks[1] * 1000 / hz),
+            static_cast<unsigned long long> (core.idleTicks[2] * 1000 / hz), static_cast<unsigned long long> (core.idleTicks[3] * 1000 / hz),
+            core.wokenBy[0], core.wokenBy[1], core.wokenBy[2], core.wokenBy[3],
+            armcpu_core_timer[cpu], armcpu_core_sgi[cpu], core.deviceInterrupts, sent, core.sentDeferred, core.cancelled,
+            static_cast<unsigned long long> (timed != 0 ? core.sendTicks * 1000ULL / timed * 1000000ULL / hz : 0),
+            static_cast<unsigned long long> (core.sendMost * 1000000000ULL / hz),
+            core.taken[0][0], core.taken[0][1], core.taken[0][2], core.taken[0][3],
+            static_cast<unsigned long long> (core.takenMost[0] * 1000000ULL / hz),
+            core.taken[1][0], core.taken[1][1], core.taken[1][2], core.taken[1][3],
+            static_cast<unsigned long long> (core.takenMost[1] * 1000000ULL / hz));
+  return static_cast<unsigned> (strnlen (row, size));
+}
