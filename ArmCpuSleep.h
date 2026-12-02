@@ -31,6 +31,14 @@ struct armcpu_sleep_board {
 };
 #define ARMCPU_SLEEP_BOARD_SIZE 56u
 
+// Optional wake source sampled by the boot core with interrupts masked.
+// A zero interval disarms it for the current sleep. Returning nonzero from
+// check ends sleep. Both callbacks must be safe without normal scheduling.
+struct armcpu_sleep_poll {
+    uint32_t (*interval_ms)(void);
+    int (*check)(void);
+};
+
 // Storm: a line kept firing after the board turned it down, and masking it left nothing to wake the system, so it woke.
 enum armcpu_wake_reason {ArmcpuWakeNone, ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm};
 
