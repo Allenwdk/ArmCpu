@@ -10,6 +10,11 @@ Registration is serialized; handlers remain installed for the platform lifetime.
 IRQ dispatch reads the interrupt's route mask and visits only its handlers.
 `armcpu_spi_mask` masks or enables a registered line from primary IRQ context.
 
+During platform sleep, `armcpu_sleep_register_poll` can add a board wake
+source without a dedicated interrupt. The boot core samples it on the virtual
+timer with interrupts masked. A zero interval keeps the poll disabled for
+that sleep, while the ordinary interrupt and watchdog deadlines still apply.
+
 Cross-core signals are GIC SGI 0, or with `armcpu-spi-ipi=1` software-pended
 SPIs 1008 to 1015 (one per logical core). A deferred signal goes out at once
 and a cancel takes nothing back. Idle is the kernel's WFI; no PSCI
@@ -68,3 +73,10 @@ including at `-Os` and `-O2`, for hypervisors that emulate register accesses.
 `tools/check-mmio-access.py` checks the compiled MMIO accessors.
 
 Build and interface details: [documentation](https://unixnu.com/reference/components). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+
+With `armcpu-spi-ipi=1`, the GIC redistributor enables SGI 0 and PPI 27. The experimental sweep of all SGIs returns before sending an interrupt. The IPI self-test uses the configured SPI transport.
+
+Uke's current integration merges upstream shared-SPI and idle/IPI/timer statistics,
+retaining 64 handler slots for Wi-Fi MSI. Its route masks are 64-bit as well;
+slots 32–63 are dispatched without truncating their route bits. Idle latency
+and Edge registration keep the upstream opt-in defaults pending measurement.
