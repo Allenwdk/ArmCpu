@@ -74,9 +74,7 @@ including at `-Os` and `-O2`, for hypervisors that emulate register accesses.
 
 Build and interface details: [documentation](https://unixnu.com/reference/components). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
 
-With `armcpu-spi-ipi=1`, the GIC redistributor enables SGI 0 and PPI 27. The experimental sweep of all SGIs returns before sending an interrupt. The IPI self-test uses the configured SPI transport.
+## Uke extensions
 
-Uke's current integration merges upstream shared-SPI and idle/IPI/timer statistics,
-retaining 64 handler slots for Wi-Fi MSI. Its route masks are 64-bit as well;
-slots 32–63 are dispatched without truncating their route bits. Idle latency
-and Edge registration keep the upstream opt-in defaults pending measurement.
+- `armcpu-spi-ipi=1` enables SGI 0 and PPI 27 on the GIC redistributor and uses the configured SPI transport for the IPI self-test.
+- Expands shared-SPI handler slots and route masks to 64 entries (`slots 0..63`) for Wi-Fi MSI without truncating upper route bits, while preserving upstream idle/edge opt-in defaults.
